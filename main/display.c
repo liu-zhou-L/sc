@@ -77,7 +77,7 @@ static void window(int y, int height)
     command(0x2c, NULL, 0);
 }
 
-#if !BUILD_GATEWAY
+#if !BUILD_GATEWAY && !CONFIG_PARTICLE_MAX30102
 static void start_panel_task(void);
 #endif
 
@@ -90,11 +90,12 @@ void display_init(void)
     ESP_ERROR_CHECK(gpio_config(&pins));
     gpio_set_level(BL, 0);
     spi_bus_config_t bus = {
+        .max_transfer_sz = 8192,
         .mosi_io_num = MOSI, .miso_io_num = -1, .sclk_io_num = CLK,
         .quadwp_io_num = -1, .quadhd_io_num = -1,
     };
     spi_device_interface_config_t dev = {
-        .clock_speed_hz = 20000000, .spics_io_num = CS, .queue_size = 1,
+        .clock_speed_hz = 40000000, .spics_io_num = CS, .queue_size = 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &dev, &lcd));
@@ -110,22 +111,48 @@ void display_init(void)
     for (int y = 0; y < 240; ++y) send_bytes(1, line, sizeof line);
     command(0x29, NULL, 0);
     gpio_set_level(BL, 1);
-#if !BUILD_GATEWAY
+#if !BUILD_GATEWAY && !CONFIG_PARTICLE_MAX30102
     start_panel_task();
 #endif
 }
 
-#if BUILD_GATEWAY
+#if BUILD_GATEWAY || CONFIG_PARTICLE_MAX30102
 void display_region(int x, int y, int w, int h, const void *pixels)
 {
     command(0x2a, (uint8_t[]){0, x, 0, x + w - 1}, 4);
     command(0x2b, (uint8_t[]){0, y, 0, y + h - 1}, 4);
     command(0x2c, NULL, 0);
-    send_bytes(1, pixels, w * h * 2);
+    // A single RAMWR window. DMA uses internal RAM on the S3.
+    static DMA_ATTR uint8_t staging[2][8192];
+    spi_transaction_t transfers[2] = {0};
+    const uint8_t *src = pixels;
+    int bytes = w*h*2;
+    int queued = 0, slot = 0;
+    spi_transaction_t *done;
+    gpio_set_level(DC, 1);
+    while (bytes) {
+        if (queued == 2) {
+            ESP_ERROR_CHECK(spi_device_get_trans_result(lcd,&done,portMAX_DELAY));
+            queued--;
+        }
+        int chunk = bytes < 8192 ? bytes : 8192;
+        memcpy(staging[slot],src,chunk);
+        // The SPI driver fills rxlength even on TX-only transfers. Reset it for the short tail.
+        transfers[slot] = (spi_transaction_t){.length = chunk * 8};
+        transfers[slot].tx_buffer=staging[slot];
+        ESP_ERROR_CHECK(spi_device_queue_trans(lcd,&transfers[slot],portMAX_DELAY));
+        queued++;
+        slot ^= 1;
+        src += chunk;
+        bytes -= chunk;
+    }
+    while (queued-- > 0)
+        ESP_ERROR_CHECK(spi_device_get_trans_result(lcd,&done,portMAX_DELAY));
 }
 #else
 #include "freertos/queue.h"
 #include "labels.h"
+#include "procotol.h"
 #if CONFIG_PARTICLE_ESPNOW
 #include "telemetry.h"
 #endif
@@ -149,6 +176,9 @@ typedef enum { BOOT, WAITING, NORMAL, FAULT, ALERT } state_t;
 
 static state_t state_for(const reading_t *r, bool started)
 {
+#if CONFIG_PARTICLE_ESPNOW
+    if (telemetry_alarms()) return ALERT;
+#endif
     if (!started) return BOOT;
     if (!r->valid) return FAULT;
 #if CONFIG_PARTICLE_IR_LIMIT > 0
@@ -168,7 +198,7 @@ static void label_row(const uint8_t *bits, int width, int x, int y, uint16_t col
     }
 }
 
-static void render_data(state_t state, uint16_t color, const smoke_sample_t *s)
+static void render_data(state_t state, uint16_t color, const reading_t *reading)
 {
     static const uint8_t *const titles[] = {
         label_boot, label_waiting, label_normal, label_fault, label_alert
@@ -179,7 +209,18 @@ static void render_data(state_t state, uint16_t color, const smoke_sample_t *s)
         075557, 026227, 071747, 071717, 055711, 074717,
         074757, 071111, 075757, 075717, 000700,
     };
-    bool blank = state == FAULT || state == BOOT;
+    const uint8_t *heading = titles[state];
+#if CONFIG_PARTICLE_ESPNOW
+    uint16_t flags=telemetry_alarms();
+    if (flags) {
+        heading=label_warning;
+        if (flags & ALARM_SMOKE) heading=label_smoke;
+        if (flags & ALARM_FALL) heading=label_fall;
+        if (flags & ALARM_SOS) heading=label_sos;
+    }
+#endif
+    const smoke_sample_t *s=&reading->sample;
+    bool blank = !reading->valid;
     uint32_t values[] = {s->red, s->ir, s->green};
     window(123, 96);
     for (int y = 0; y < 96; y++) {
@@ -187,9 +228,9 @@ static void render_data(state_t state, uint16_t color, const smoke_sample_t *s)
         if (y < 22) {
 #if CONFIG_PARTICLE_DEMO
             label_row(label_demo, 40, 56, y, 0xfe48);
-            label_row(titles[state], 80, 104, y, color);
+            label_row(heading, 80, 104, y, color);
 #else
-            label_row(titles[state], 80, 80, y, color);
+            label_row(heading, 80, 80, y, color);
 #endif
         } else if (y >= 26) {
             int row = (y - 26) / 24, dy = (y - 26) % 24;
@@ -241,7 +282,7 @@ static void panel_task(void *arg)
                 line[x] = bright ? __builtin_bswap16(color) : 0;
             for (int y = 0; y < 120; ++y) send_bytes(1, line, sizeof line);
         }
-        if (changed || fresh) render_data(state, titles[state], &r.sample);
+        if (changed || fresh) render_data(state, titles[state], &r);
         previous = state;
     }
 }

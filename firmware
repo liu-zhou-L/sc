@@ -11,6 +11,8 @@ case "${1:-}" in
   gateway                    圆屏网关
   demo                       圆屏演示采集
   env                        圆屏真实采集
+  max30102                   MAX30102 双通道测试
+  physio                     MAX30102 + AD8232 联网生理节点
 
 编译全部固件      ./firmware build all
 查找串口          ls -l /dev/serial/by-id/
@@ -23,9 +25,13 @@ HELP
             gateway) variant=gateway-lcd ;;
             demo) variant=environment-lcd-demo ;;
             env) variant=environment-lcd-real ;;
+            max30102) variant=max30102-test ;;
+            physio) variant=physio-lcd ;;
         esac
         case "$variant" in
             gateway-lcd) role=gateway; dir=build/gateway ;;
+            max30102-test) role=max30102; dir=build/max30102 ;;
+            physio-lcd) role=physio; dir=build/physio ;;
             environment-lcd-demo) role=lcd-demo; dir=build/lcd-demo ;;
             environment-lcd-real) role=lcd; dir=build/lcd ;;
             all) role="$variant" ;;
@@ -40,6 +46,8 @@ HELP
         if [[ "$role" == all ]]; then
             ./firmware build gateway
             ./firmware build demo
+            ./firmware build max30102
+            ./firmware build physio
             exec ./firmware build env
         fi
         ./firmware "$role"
@@ -51,9 +59,11 @@ case "${1:-}" in
     all)
         if [ "$#" -ne 1 ]; then echo "Usage: ./firmware all" >&2; exit 2; fi
         exec ./firmware build all ;;
-    env|lcd) args=(-B build/lcd -D BUILD_GATEWAY=OFF -D "SDKCONFIG=$PWD/sdkconfig.screen" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.lcd') ;;
-    gateway) args=(-B build/gateway -D BUILD_GATEWAY=ON -D "SDKCONFIG=$PWD/sdkconfig.gateway" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.lcd') ;;
-    *) echo "Usage: ./firmware all | ./firmware {env|demo|gateway|lcd|lcd-demo} [idf.py arguments]" >&2; exit 2 ;;
+    max30102) args=(-B build/max30102 -D BUILD_GATEWAY=OFF -D "SDKCONFIG=$PWD/build/max30102.config" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.max30102") ;;
+    physio) args=(-B build/physio -D BUILD_GATEWAY=OFF -D "SDKCONFIG=$PWD/build/physio.config" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.physio") ;;
+    env|lcd) args=(-B build/lcd -D BUILD_GATEWAY=OFF -D "SDKCONFIG=$PWD/sdkconfig.screen" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.lcd;sdkconfig.sensor') ;;
+    gateway) args=(-B build/gateway -D BUILD_GATEWAY=ON -D "SDKCONFIG=$PWD/sdkconfig.gateway" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.lcd;sdkconfig.hub') ;;
+    *) echo "Usage: ./firmware all | ./firmware {env|demo|gateway|max30102|physio|lcd|lcd-demo} [idf.py arguments]" >&2; exit 2 ;;
 esac
 shift
 if [ "$#" -eq 0 ]; then set -- build; fi

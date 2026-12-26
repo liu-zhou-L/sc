@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "gateway.h"
@@ -9,15 +10,16 @@
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "gateway_font.h"
 
-enum { SYSTEM, LIST, DETAIL, RAW, PAGE_COUNT };
+enum { SYSTEM, LIST, DETAIL, RAW, SETTINGS, ACCESS, PAGE_COUNT };
 enum { BG=0x08121e, CARD=0x14283b, WHITE=0xf2f7fc, MUTED=0x9eb6cd,
        AQUA=0x44e5e2, GREEN=0x66efa5, AMBER=0xffbc54, DARK=0x052334 };
-enum { GO_LIST, GO_SYSTEM, PREV, NEXT, FIRST, SECOND, GO_RAW, BACK };
+enum { GO_LIST, GO_SYSTEM, PREV, NEXT, FIRST, SECOND, GO_RAW, BACK, MODE, SWITCH, MANAGE, CHANGE };
 
 static QueueHandle_t snapshots;
 static registry_t view;
@@ -26,12 +28,19 @@ static lv_obj_t *pages[PAGE_COUNT], *summary, *uptime, *heap, *heading, *empty;
 static lv_obj_t *rows[2], *types[2], *values[2], *states[2], *addresses[2], *arrows[2];
 static lv_obj_t *axis_labels[4];
 static lv_obj_t *title, *metric, *trend, *chart, *other, *raw_button;
+static lv_obj_t *raw_card,*wave;
+static lv_coord_t ecg_points[HISTORY_LENGTH];
 static lv_obj_t *raw_mac, *raw_state, *raw_values[3];
 static lv_chart_series_t *series;
 static lv_coord_t points[HISTORY_LENGTH];
 static lv_disp_draw_buf_t draw_buf;
 static lv_disp_drv_t driver;
-static lv_color_t pixels[240*8];
+static QueueHandle_t frames;
+static lv_obj_t *role_hint;
+static lv_obj_t *mode, *passcode, *target, *decision, *banner;
+static lv_obj_t *vitals[3];
+static bool revoke_confirm;
+static uint8_t selected_mac[6];
 static lv_indev_drv_t input;
 static lv_indev_t *pointer;
 
@@ -40,10 +49,25 @@ void gateway_ui_publish(const registry_t *snapshot)
     xQueueOverwrite(snapshots,snapshot);
 }
 
-static void flush(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *colors)
+static void transfer_task(void *arg)
 {
-    display_region(a->x1,a->y1,lv_area_get_width(a),lv_area_get_height(a),colors);
-    lv_disp_flush_ready(drv);
+    lv_color_t *frame;
+    for (;;) {
+        if (xQueueReceive(frames,&frame,portMAX_DELAY)) {
+            display_region(0,0,240,240,frame);
+            lv_disp_flush_ready(&driver);
+        }
+    }
+}
+
+static void flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colors)
+{
+    xQueueSend(frames,&colors,portMAX_DELAY);
+}
+
+static void wait_for_display(lv_disp_drv_t *drv)
+{
+    vTaskDelay(1);
 }
 
 static void show(lv_obj_t *obj, bool visible)
@@ -100,14 +124,35 @@ static void navigate(int action)
         unsigned i=page*2+action-FIRST;
         if (i>=view.count) return;
         selected=i;
-        dest=DETAIL;
+        memcpy(selected_mac,view.nodes[i].mac,6);
+        dest=view.nodes[i].approved && !view.nodes[i].requested_role?DETAIL:ACCESS;
         break;
     }
     case GO_RAW:
-        if (view.nodes[selected].type==NODE_ENV) dest=RAW;
+        dest=RAW;
         break;
-    case BACK: if (screen>SYSTEM) dest=screen-1; break;
+    case MODE: dest=SETTINGS; break;
+    case SWITCH: settings_toggle(); break;
+    case MANAGE: dest=ACCESS; break;
+    case CHANGE: {
+        node_t *n=&view.nodes[selected];
+        if (memcmp(n->mac,selected_mac,6)) return;
+        if (n->approved && !revoke_confirm) {
+            revoke_confirm=true;
+            break;
+        }
+        setting_t cmd={.type=n->type,.action=n->approved?'R':'A'};
+        memcpy(cmd.mac,n->mac,6);
+        if (settings_request(cmd)) dest=LIST;
+        break;
     }
+    case BACK:
+        if (screen==SETTINGS) dest=SYSTEM;
+        else if (screen==ACCESS) dest=LIST;
+        else if (screen>SYSTEM) dest=screen-1;
+        break;
+    }
+    if (screen!=dest) revoke_confirm=false;
     bool forward=dest>screen;
     screen=dest;
     refresh();
@@ -155,7 +200,21 @@ static void create_pages(void)
     label(card,0,27,184,buf,AQUA);
     uptime=label(p,0,122,240,"",WHITE);
     heap=label(p,0,146,240,"",MUTED);
-    button(p,58,176,124,36,"节点列表 >",GO_LIST);
+    button(p,44,174,64,34,"设置",MODE);
+    button(p,112,174,84,34,"节点列表",GO_LIST);
+    p=pages[SETTINGS];
+    label(p,0,18,240,"网关设置",WHITE);
+    mode=label(p,0,54,240,"",AQUA);
+    passcode=label(p,0,83,240,"",WHITE);
+    button(p,37,116,166,40,"切换 USB / 蓝牙",SWITCH);
+    button(p,65,175,110,35,"返回",BACK);
+    p=pages[ACCESS];
+    label(p,0,23,240,"节点授权",WHITE);
+    target=label(p,0,53,240,"",MUTED);
+    role_hint=label(p,0,76,240,"",AMBER);
+    lv_obj_t *action=button(p,41,102,158,46,NULL,CHANGE);
+    decision=label(action,0,14,158,"",AQUA);
+    button(p,65,172,110,35,"返回列表",BACK);
 
     p=pages[LIST];
     heading=label(p,0,15,240,"",WHITE);
@@ -174,7 +233,8 @@ static void create_pages(void)
     button(p,82,174,76,35,"系统",GO_SYSTEM);
 
     p=pages[DETAIL];
-    title=label(p,0,10,240,"",MUTED);
+    lv_obj_t *access=button(p,62,7,116,25,NULL,MANAGE);
+    title=label(access,0,3,116,"",AQUA);
     metric=label(p,0,33,240,"",WHITE);
     trend=label(p,0,55,240,"",GREEN);
     chart=lv_chart_create(p);
@@ -195,7 +255,8 @@ static void create_pages(void)
     axis_labels[1]=label(p,22,133,22,"0",MUTED);
     axis_labels[2]=label(p,37,149,64,"-30秒",MUTED);
     axis_labels[3]=label(p,152,149,60,"现在",MUTED);
-    other=label(p,0,103,240,"",WHITE);
+    other=label(p,0,144,240,"",MUTED);
+    for (int i=0;i<3;i++) vitals[i]=label(p,0,77+22*i,240,"",WHITE);
     raw_button=button(p,114,174,82,34,"原始数据",GO_RAW);
     button(p,44,174,66,34,"列表",BACK);
 
@@ -204,13 +265,29 @@ static void create_pages(void)
     raw_mac=label(p,0,39,240,"",MUTED);
     raw_state=label(p,0,62,240,"",GREEN);
     card=lv_obj_create(p);
+    raw_card=card;
     place(card,29,86,182,82,CARD);
+    wave=lv_chart_create(p);
+    place(wave,29,86,182,82,CARD);
+    lv_obj_clear_flag(wave,LV_OBJ_FLAG_CLICKABLE);
+    lv_chart_set_type(wave,LV_CHART_TYPE_LINE);
+    lv_chart_set_range(wave,LV_CHART_AXIS_PRIMARY_Y,0,254);
+    lv_chart_set_point_count(wave,HISTORY_LENGTH);
+    lv_chart_set_div_line_count(wave,3,4);
+    lv_obj_set_style_size(wave,0,LV_PART_INDICATOR);
+    lv_chart_series_t *trace=lv_chart_add_series(wave,lv_color_hex(GREEN),LV_CHART_AXIS_PRIMARY_Y);
+    lv_chart_set_ext_y_array(wave,trace,ecg_points);
+    show(wave,false);
     const char *channels[]={"红光","红外","绿光"};
     for (int i=0;i<3;i++) {
         label(card,13,7+i*25,62,channels[i],MUTED);
         raw_values[i]=label(card,89,7+i*25,78,"--",WHITE);
     }
     button(p,58,177,124,34,"< 节点信息",BACK);
+    banner=label(lv_layer_top(),56,32,128,"",WHITE);
+    lv_obj_set_style_bg_color(banner,lv_color_hex(0xbb1428),0);
+    lv_obj_set_style_bg_opa(banner,LV_OPA_COVER,0);
+    show(banner,false);
 }
 
 static const char *kind(const node_t *n)
@@ -228,10 +305,42 @@ static bool current(const node_t *n)
 static void refresh(void)
 {
     char buf[64];
+    show(banner,view.alarms!=0);
+    if (view.alarms) {
+        const char *reason="设备报警";
+        if (view.alarms & ALARM_ELECTRODE) reason="电极脱落";
+        if (view.alarms & ALARM_SMOKE) reason="烟雾报警";
+        if (view.alarms & ALARM_FALL) reason="摔倒报警";
+        if (view.alarms & ALARM_SOS) reason="紧急求救";
+        update(banner,reason,WHITE);
+    }
+    if (screen==SETTINGS) {
+        unsigned pin=settings_pin();
+        update(mode,pin?"蓝牙 SC-Hub":"USB  串口",AQUA);
+        if (pin) snprintf(buf,sizeof buf,"连接码 %06u",pin);
+        else strcpy(buf,"115200");
+        update(passcode,buf,WHITE);
+        return;
+    }
+    if ((screen==ACCESS || screen==DETAIL || screen==RAW) &&
+        memcmp(selected_mac,view.nodes[selected].mac,6)) {
+        navigate(GO_LIST);
+        return;
+    }
+    if (screen==ACCESS) {
+        const node_t *n=&view.nodes[selected];
+        snprintf(buf,sizeof buf,MACSTR,MAC2STR(n->mac));
+        update(target,buf,WHITE);
+        const char *requested=n->requested_role==NODE_PHYSIO?"申请改为生理监测":"申请改为环境采集";
+        update(role_hint,n->requested_role?requested:kind(n),AMBER);
+        update(decision,!n->approved?"通过申请":revoke_confirm?"确认撤销":"撤销授权",n->approved?AMBER:AQUA);
+        return;
+    }
     if (screen==SYSTEM) {
-        int online=0;
+        int online=0, pending=0;
         for (unsigned i=0;i<view.count;i++) online+=view.nodes[i].online;
-        snprintf(buf,sizeof buf,"在线 %d / %u",online,view.count);
+        for (unsigned i=0;i<view.count;i++) pending+=!view.nodes[i].approved;
+        snprintf(buf,sizeof buf,"在线 %d  待审 %d",online,pending);
         update(summary,buf,GREEN);
         unsigned sec=pdTICKS_TO_MS(xTaskGetTickCount())/1000;
         snprintf(buf,sizeof buf,"运行 %02u:%02u:%02u",sec/3600,sec/60%60,sec%60);
@@ -251,10 +360,14 @@ static void refresh(void)
             if (k>=view.count) continue;
             const node_t *n=&view.nodes[k];
             update(types[i],kind(n),WHITE);
-            update(states[i],n->online?"在线":"离线",n->online?GREEN:MUTED);
+            if (n->requested_role) update(states[i],"换型",AMBER);
+            else update(states[i],!n->approved?"待审":n->online?"在线":"离线",!n->approved?AMBER:n->online?GREEN:MUTED);
             snprintf(buf,sizeof buf,MACSTR,MAC2STR(n->mac));
             update(addresses[i],buf,MUTED);
-            if (current(n) && n->sample.index.state==INDEX_READY)
+            if (n->type==NODE_PHYSIO && n->online && n->received &&
+                xTaskGetTickCount()-n->last_data<pdMS_TO_TICKS(2000) && (n->physio.valid&1))
+                snprintf(buf,sizeof buf,"%.0f",n->physio.heart_rate);
+            else if (current(n) && n->sample.index.state==INDEX_READY)
                 snprintf(buf,sizeof buf,"%u",n->sample.index.value);
             else strcpy(buf,"--");
             update(values[i],buf,AQUA);
@@ -266,6 +379,25 @@ static void refresh(void)
     const char *status=!n->online?"离线":!n->received?"等待数据":
                        !n->sample.valid?"采集故障":!valid?"数据超时":"在线";
     if (screen==RAW) {
+        bool bio=n->type==NODE_PHYSIO;
+        show(raw_card,!bio);
+        show(wave,bio);
+        if (bio) {
+            bool fresh=n->online && n->have_raw && xTaskGetTickCount()-n->raw_at<pdMS_TO_TICKS(1000);
+            if (fresh && (n->raw.flags&RAW_OPTICAL))
+                snprintf(buf,sizeof buf,"R %lu  IR %lu",(unsigned long)n->raw.red,(unsigned long)n->raw.ir);
+            else strcpy(buf,"R --  IR --");
+            update(raw_mac,buf,WHITE);
+            uint16_t v=n->raw.ecg[ECG_COUNT-1];
+            if (fresh && (n->raw.flags&(RAW_LO_PLUS|RAW_LO_MINUS))) strcpy(buf,"电极脱落");
+            else if (fresh && v!=ECG_GAP) snprintf(buf,sizeof buf,"ECG  %u",v);
+            else strcpy(buf,"ECG  --");
+            update(raw_state,buf,fresh && v!=ECG_GAP?GREEN:AMBER);
+            for (int j=0;j<HISTORY_LENGTH;j++)
+                ecg_points[j]=fresh && n->history[j]!=255?n->history[j]:LV_CHART_POINT_NONE;
+            lv_chart_refresh(wave);
+            return;
+        }
         snprintf(buf,sizeof buf,MACSTR,MAC2STR(n->mac));
         update(raw_mac,buf,MUTED);
         if (valid && n->sample.magic[1]=='D') status="演示数据";
@@ -278,18 +410,52 @@ static void refresh(void)
         }
         return;
     }
-    update(title,kind(n),MUTED);
+    snprintf(buf,sizeof buf,"%s  >",kind(n));
+    update(title,buf,AQUA);
     bool env=n->type==NODE_ENV;
     show(chart,env);
     for (int i=0;i<4;i++) show(axis_labels[i],env);
-    show(raw_button,env);
+    show(raw_button,env || n->have_raw);
     show(other,!env);
+    for (int i=0;i<3;i++) show(vitals[i],!env);
     if (!env) {
+        const struct PhysioData *d=&n->physio;
+        uint8_t mask=n->online && n->received && xTaskGetTickCount()-n->last_data<pdMS_TO_TICKS(2000)?d->valid:0;
+        const char *names[]={"心率","血氧","体温"};
+        double measurements[]={d->heart_rate,d->spo2,d->temperature};
+        for (int i=0;i<3;i++) {
+            if (mask&(1<<i)) snprintf(buf,sizeof buf,"%s  %.1f",names[i],measurements[i]);
+            else snprintf(buf,sizeof buf,"%s  --",names[i]);
+            update(vitals[i],buf,WHITE);
+        }
         update(metric,n->online?"在线":"离线",n->online?GREEN:MUTED);
+        if (mask&8) {
+            snprintf(buf,sizeof buf,"电量 %u%%",d->battery);
+            update(metric,buf,GREEN);
+        }
         snprintf(buf,sizeof buf,"运行 %lu 秒",(unsigned long)n->uptime/1000);
         update(trend,buf,WHITE);
         snprintf(buf,sizeof buf,MACSTR,MAC2STR(n->mac));
         update(other,buf,WHITE);
+        return;
+    }
+    if (!n->received && n->have_env && n->online &&
+        xTaskGetTickCount()-n->last_env<pdMS_TO_TICKS(3000)) {
+        show(chart,false);
+        show(raw_button,false);
+        for (int i=0;i<4;i++) show(axis_labels[i],false);
+        const float readings[]={n->environment.temperature,n->environment.humidity,
+                                n->environment.gas,n->environment.light};
+        const char *names[]={"温度","湿度","气体","光照"};
+        update(metric,"环境数据",WHITE);
+        update(trend,"在线",GREEN);
+        for (int i=0;i<4;i++) {
+            lv_obj_t *l=i==3?other:vitals[i];
+            show(l,true);
+            if (isfinite(readings[i])) snprintf(buf,sizeof buf,"%s %.1f",names[i],readings[i]);
+            else snprintf(buf,sizeof buf,"%s --",names[i]);
+            update(l,buf,WHITE);
+        }
         return;
     }
     const smoke_index_t *idx=&n->sample.index;
@@ -417,10 +583,18 @@ static void ui_task(void *arg)
 {
     touch_init();
     lv_init();
-    lv_disp_draw_buf_init(&draw_buf,pixels,NULL,240*8);
+    const size_t count=240*240;
+    lv_color_t *front=heap_caps_malloc(count*sizeof *front,MALLOC_CAP_SPIRAM);
+    lv_color_t *back=heap_caps_malloc(count*sizeof *back,MALLOC_CAP_SPIRAM);
+    frames=xQueueCreate(1,sizeof(lv_color_t *));
+    ESP_ERROR_CHECK(front && back && frames?ESP_OK:ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(transfer_task,"lcd_dma",4096,NULL,5,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
+    lv_disp_draw_buf_init(&draw_buf,front,back,count);
     lv_disp_drv_init(&driver);
     driver.hor_res=240;
     driver.ver_res=240;
+    driver.full_refresh=1;
+    driver.wait_cb=wait_for_display;
     driver.flush_cb=flush;
     driver.draw_buf=&draw_buf;
     lv_disp_drv_register(&driver);

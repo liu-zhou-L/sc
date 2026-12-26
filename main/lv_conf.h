@@ -9,6 +9,6 @@
 #define LV_USE_THEME_MONO 0
 #define LV_USE_BTN 1
 #define LV_USE_LABEL 1
-#define LV_DISP_DEF_REFR_PERIOD 30
+#define LV_DISP_DEF_REFR_PERIOD 20
 #define LV_INDEV_DEF_READ_PERIOD 15
 #endif

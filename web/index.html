@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SC 网关管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f7;color:#122b35;font:15px/1.6 system-ui,sans-serif}
+main{max-width:950px;margin:auto;padding:30px 20px}
+header,.line,.device,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.line{justify-content:space-between}
+header{margin-bottom:22px}h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:18px}
+section{background:white;border:1px solid #dce5e6;border-radius:18px;padding:22px;margin:16px 0}
+#connect{background:#102f39;color:white;border:0}
+#connect p{color:#c6e1e5}#connect .line{margin-top:14px}
+button,input{font:inherit;min-height:44px;border:1px solid #bed0d3;border-radius:10px;padding:8px 15px;background:white;color:#183943}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.5;cursor:default}
+.primary{background:#007869;border-color:#007869;color:white}
+#usb{background:#72efd2;border-color:#72efd2}input{width:115px}
+p,small{color:#526e76}small{font-size:13px}form{margin-top:16px}
+#status{font-weight:600;color:#006755}#alarm{color:#941f2d;background:#fff2ed;border-color:#ffc5b4}
+.device{padding:16px 0;border-bottom:1px solid #e4ebed}.device:last-child{border-bottom:0;padding-bottom:0}
+.device div{flex:1;min-width:160px}code{display:block;font-size:14px}
+.danger{color:#ad3042}.pending{color:#975100}.online{color:#006958}
+#nodes:empty:after{content:'等待连接网关';display:block;color:#637d84;padding-top:12px}
+[hidden]{display:none!important}
+@media(max-width:540px){main{padding:20px 12px}section{padding:16px}h1{font-size:21px}.device{gap:8px}.device button{padding:7px 11px}#connect input{flex:1}}
+</style>
+<main>
+<header><h1>SC 网关管理</h1><span id="status" role="status">未连接</span></header>
+<section id="connect">
+<div class="line" style="margin:0"><h2>连接网关</h2><button id="stop" hidden>断开连接</button></div>
+<p>在网关首页点「设置」选择模式。蓝牙模式下输入屏幕上的六位连接码。</p>
+<form id="links">
+<button id="usb" type="button">USB 串口</button>
+<input id="pin" inputmode="numeric" maxlength="6" placeholder="连接码" aria-label="蓝牙连接码">
+<button id="ble" type="submit">蓝牙连接</button>
+</form>
+<p id="hint" aria-live="polite"></p>
+</section>
+<section id="alarm" role="alert" hidden></section>
+<section><div class="line"><h2>节点管理</h2><small id="count"></small></div><div id="nodes"></div></section>
+<section><h2>烟雾指数报警</h2><p>默认 30。连续 3 组达到阈值触发，连续 5 组降到阈值减 5（最低 0）或以下解除。演示数据也参与判断。设为 0 只关闭网关指数报警，离线采集器按 30 本地提示。</p>
+<form id="threshold"><input type="number" id="limit" min="0" max="100" required placeholder="0–100" aria-label="烟雾阈值"><button class="primary">保存阈值</button><span id="saved"></span></form>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const service='faca0010-1f89-4ec4-9b08-014427266471';
+const characteristic='faca0011-1f89-4ec4-9b08-014427266471';
+const encode=s=>new TextEncoder().encode(s);
+let port,reader,device,ble,timer,busy=false,updated=0,lastState='',serialBuffer='';
+const alarms=[[1,'摔倒'],[2,'心率过高'],[4,'心率过低'],[8,'电极脱落'],[16,'低电量'],[32,'紧急求救'],[256,'烟雾']];
+function availability(){
+  $('usb').disabled=!navigator.serial;
+  $('ble').disabled=!navigator.bluetooth;
+  $('pin').disabled=!navigator.bluetooth;
+  $('limit').disabled=$('threshold').querySelector('button').disabled=!updated;
+  $('hint').textContent=!isSecureContext?'请通过 HTTPS 或 localhost 打开网页。':
+    !navigator.bluetooth && !navigator.serial?'此浏览器缺少设备接口，请使用支持 Web Serial 或 Web Bluetooth 的浏览器。':
+    !navigator.bluetooth?'当前浏览器可用 USB 串口。':!navigator.serial?'当前浏览器可用蓝牙。':'';
+}
+function render(line){
+  if(!/^@GW \d+ \d+( [0-9a-f]{12},[12],[01],[01],\d+)*$/.test(line))return;
+  updated=Date.now();
+  $('status').textContent=ble?'蓝牙已连接':'USB 已连接';
+  if(line===lastState)return;
+  lastState=line;
+  availability();
+  const [,limit,flags,...rows]=line.split(' ');
+  if(document.activeElement!==$('limit'))$('limit').value=limit;
+  $('saved').textContent='当前 '+(limit==='0'?'关闭':limit);
+  $('alarm').hidden=+flags===0;
+  $('alarm').textContent='活动报警 · '+(alarms.filter(([b])=>flags&b).map(a=>a[1]).join('、')||flags);
+  const nodes=rows.map(r=>r.split(',')).sort((a,b)=>a[2]-b[2]);
+  $('count').textContent=nodes.filter(n=>+n[3]).length+' 在线 · '+nodes.filter(n=>!+n[2]).length+' 待审';
+  $('nodes').replaceChildren();
+  if(!nodes.length)$('nodes').textContent='等待节点发起注册';
+  for(const [mac,type,approved,online,alarm] of nodes){
+    const addr=mac.match(/../g).join(':').toUpperCase();
+    const row=document.createElement('div');
+    row.className='device';
+    const name=document.createElement('div');
+    name.textContent=type==='2'?'环境节点':'生理节点';
+    const code=document.createElement('code');
+    code.textContent=addr;
+    name.append(code);
+    const state=document.createElement('span');
+    state.className=!+approved?'pending':+online?'online':'';
+    state.textContent=!+approved?'待审核':+online?'在线':'已授权 · 离线';
+    if(+alarm)state.textContent+=' · 报警';
+    const action=document.createElement('button');
+    action.textContent=+approved?'撤销':'通过';
+    action.className=+approved?'danger':'primary';
+    action.onclick=()=>{
+      if(!+approved||confirm('撤销 '+addr+' 的授权？')) send((+approved?'R':'A')+type+mac);
+    };
+    row.append(name,state,action);
+    $('nodes').append(row);
+  }
+}
+async function readUSB(active){
+  const decoder=new TextDecoder();
+  try{
+    while(active===reader){
+      const {done,value}=await active.read();
+      if(done)break;
+      serialBuffer+=decoder.decode(value,{stream:true});
+      const lines=serialBuffer.split('\n');
+      serialBuffer=lines.pop().slice(-512);
+      for(const line of lines)render(line.trim());
+    }
+  }catch(e){if(active===reader)$('hint').textContent=e.message}
+  finally{active.releaseLock();if(active===reader)disconnect('USB 已断开')}
+}
+async function transfer(command){
+  if(ble){
+    if(command)await ble.writeValueWithResponse(encode(command));
+    else render(new TextDecoder().decode(await ble.readValue()));
+  }else if(port?.writable){
+    const w=port.writable.getWriter();
+    try{await w.write(encode((command||'?')+'\n'))}finally{w.releaseLock()}
+  }
+}
+async function send(cmd){
+  if(busy && !cmd)return;
+  while(busy)await new Promise(resolve=>setTimeout(resolve,25));
+  busy=true;
+  try{
+    await transfer(cmd);
+    if(Date.now()-updated>5000)await disconnect('网关超时，请核对设置模式');
+  }catch(e){await disconnect('连接失败 '+e.message)}
+  finally{busy=false}
+}
+async function disconnect(message){
+  clearInterval(timer);
+  const r=reader,p=port,d=device;
+  reader=port=ble=device=null;
+  updated=0;lastState=serialBuffer='';
+  $('nodes').replaceChildren();
+  $('count').textContent=$('saved').textContent='';
+  $('alarm').hidden=true;
+  $('links').hidden=false;
+  $('stop').hidden=true;
+  $('status').textContent=message;
+  availability();
+  if(d?.gatt.connected)d.gatt.disconnect();
+  if(r)await r.cancel().catch(()=>{});
+  if(p)await p.close().catch(()=>{});
+}
+async function connect(wireless){
+  $('links').hidden=true;
+  $('status').textContent='正在连接';
+  try{
+    if(wireless){
+      if(!/^\d{6}$/.test($('pin').value))throw Error('请输入六位连接码');
+      device=await navigator.bluetooth.requestDevice({filters:[{services:[service]}]});
+      device.addEventListener('gattserverdisconnected',e=>{if(e.target===device)disconnect('蓝牙已断开')});
+      const server=await device.gatt.connect();
+      ble=await (await server.getPrimaryService(service)).getCharacteristic(characteristic);
+      await transfer('P'+$('pin').value);
+      $('pin').value='';
+    }else{
+      port=await navigator.serial.requestPort();
+      await port.open({baudRate:115200});
+      reader=port.readable.getReader();
+      readUSB(reader);
+    }
+    $('stop').hidden=false;
+    updated=Date.now();
+    timer=setInterval(()=>send(),1000);
+    await send();
+  }catch(e){await disconnect(e.message)}
+}
+$('usb').onclick=()=>connect(false);
+$('links').onsubmit=e=>{e.preventDefault();connect(true)};
+$('stop').onclick=()=>disconnect('已断开');
+$('threshold').onsubmit=e=>{e.preventDefault();send('T'+$('limit').value)};
+availability();
+</script>
+</html>

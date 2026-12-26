@@ -1,3 +1,4 @@
+#pragma once
 #include <stdint.h>
 
 enum NodeID : uint8_t
@@ -15,6 +16,7 @@ enum MsgType : uint8_t
 
     MSG_PHYSIO = 0x10,
     MSG_ENV = 0x11,
+    MSG_PHYSIO_RAW = 0x12,
 
     MSG_ALARM = 0x20,
     MSG_CLEAR = 0x21,
@@ -70,4 +72,9 @@ struct AckData
     uint16_t seq;   // 被确认的帧序号
     uint8_t type;   // 被确认的消息类型
     uint8_t result; // 0表示成功
+};
+enum AlarmFlags {
+    ALARM_FALL = 1, ALARM_HIGH_HR = 2, ALARM_LOW_HR = 4,
+    ALARM_ELECTRODE = 8, ALARM_BATTERY = 16, ALARM_SOS = 32,
+    ALARM_SMOKE = 256
 };

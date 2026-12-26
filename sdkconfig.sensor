@@ -1,0 +1,2 @@
+# The real sensor uses a single LCD scanline and needs no external RAM.
+CONFIG_SPIRAM=n

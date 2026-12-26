@@ -1,4 +1,7 @@
 menu "Particle monitor"
+config PARTICLE_MAX30102
+    bool "MAX30102 optical frontend"
+    default n
 config PARTICLE_DEMO
     bool "Simulate environment samples without MAX30105"
     default n
@@ -18,6 +21,14 @@ config PARTICLE_SCL
 config PARTICLE_ESPNOW
     bool "ESP-NOW telemetry (unencrypted broadcast)"
     default y
+config PARTICLE_PHYSIO
+    bool "MAX30102 + AD8232 ESP-NOW node"
+    depends on PARTICLE_MAX30102 && PARTICLE_ESPNOW
+    default n
+config PARTICLE_GATEWAY_MAC
+    string "Gateway MAC (aa:bb:cc:dd:ee:ff, empty for discovery)"
+    depends on PARTICLE_ESPNOW
+    default ""
 config PARTICLE_CHANNEL
     int "ESP-NOW channel"
     depends on PARTICLE_ESPNOW
