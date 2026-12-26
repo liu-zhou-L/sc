@@ -29,12 +29,22 @@ typedef struct { struct FrameHeader header; struct AlarmData data; } alarm_packe
 _Static_assert(sizeof(env_packet_t)==28 && sizeof(physio_packet_t)==24 &&
                sizeof(alarm_packet_t)==12, "Unexpected wire layout");
 
-enum { ECG_COUNT=20, ECG_GAP=0xffff, RAW_OPTICAL=1, RAW_LO_PLUS=2, RAW_LO_MINUS=4 };
+enum { ECG_COUNT=5, ECG_GAP=0xffff, RAW_OPTICAL=1, RAW_LO_PLUS=2, RAW_LO_MINUS=4 };
 typedef struct {
     struct FrameHeader header;
     uint32_t red,ir;
     uint16_t ecg[ECG_COUNT];
     uint8_t flags;
-    uint8_t reserved[3];
+    uint8_t reserved[5];
 } physio_raw_t;
-_Static_assert(sizeof(physio_raw_t)==60,"Check raw physiology ABI");
+_Static_assert(sizeof(physio_raw_t)==32,"Check raw physiology ABI");
+
+// Previous 5 Hz nodes sent 20 samples per packet. Only gateways decode this layout.
+enum { LEGACY_ECG_COUNT=20 };
+typedef struct {
+    struct FrameHeader header;
+    uint32_t red,ir;
+    uint16_t ecg[LEGACY_ECG_COUNT];
+    uint8_t flags,reserved[3];
+} legacy_physio_raw_t;
+_Static_assert(sizeof(legacy_physio_raw_t)==60,"Check legacy raw physiology ABI");

@@ -1,7 +1,7 @@
 if(CONFIG_PARTICLE_MAX30102 AND NOT BUILD_GATEWAY)
     set(sources max30102_test.c pulse_rate.c oxygen.c)
     if(CONFIG_PARTICLE_PHYSIO)
-        list(APPEND sources physio.c telemetry.c radio.c)
+        list(APPEND sources ecg_rate.c physio.c telemetry.c radio.c)
     endif()
 elseif(BUILD_GATEWAY)
     set(sources gateway.c radio.c settings.c)

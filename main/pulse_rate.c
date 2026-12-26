@@ -3,25 +3,32 @@
 #include <string.h>
 
 enum { WINDOW=125, MIN_LAG=7, MAX_LAG=43 };
-static float signal_ir[WINDOW], corr[MAX_LAG+2];
-static unsigned count, partial, sum, bpm, pos, filled, step;
+static float signal_ir[WINDOW], filtered[WINDOW], corr[MAX_LAG+2];
+static unsigned candidate, count, partial, sum, bpm, pos, filled, step;
 
 void pulse_reset(void)
 {
-    count=partial=sum=bpm=pos=filled=step=0;
+    candidate=count=partial=sum=bpm=pos=filled=step=0;
 }
 
 // Normalized autocorrelation of a five-second window at 25 Hz.
 static unsigned estimate(void)
 {
-    float energy=0;
-    for (int i=0;i<WINDOW;i++) energy+=signal_ir[i]*signal_ir[i];
-    if (energy<WINDOW*8*8) return 0;
+    float energy=0,recent=0;
+    // Smooth the derivative to reduce the impact of high-frequency noise.
+    for (int i=1;i<WINDOW-1;i++) {
+        float x=.25f*(signal_ir[i-1]+2*signal_ir[i]+signal_ir[i+1]);
+        filtered[i]=x;
+        energy+=x*x;
+        if (i>=WINDOW-21) recent+=x*x;
+    }
+    // Do not report a previous pulse after the optical signal disappears.
+    if (energy<WINDOW*8*8 || recent<20*8*8 || recent<.012f*energy) return 0;
     float best=0;
     for (int lag=MIN_LAG-1;lag<=MAX_LAG+1;lag++) {
         float xy=0,xx=0,yy=0;
-        for (int i=lag;i<WINDOW;i++) {
-            float x=signal_ir[i],y=signal_ir[i-lag];
+        for (int i=lag+1;i<WINDOW-1;i++) {
+            float x=filtered[i],y=filtered[i-lag];
             xy+=x*y;
             xx+=x*x;
             yy+=y*y;
@@ -68,6 +75,21 @@ unsigned pulse_push(uint32_t ir)
         count--;
     }
     signal_ir[count++]=change;
-    if (count==WINDOW && step++%10==0) bpm=estimate();
+    if (count==WINDOW && step++%10==0) {
+        unsigned rate=estimate();
+        if (!rate) {
+            candidate=bpm=0;
+        } else if (bpm && fabsf((float)rate-bpm)<=.15f*bpm) {
+            bpm=(2*bpm+rate+1)/3;
+            candidate=0;
+        } else if (candidate && fabsf((float)rate-candidate)<=.08f*candidate) {
+            bpm=(rate+candidate+1)/2;
+            candidate=0;
+        } else {
+            // Confirm acquisition and large jumps on the next analysis frame.
+            candidate=rate;
+            bpm=0;
+        }
+    }
     return bpm;
 }

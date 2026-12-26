@@ -32,6 +32,14 @@ static atomic_uint alarms;
 #define LOCAL_ROLE NODE_PHYSIO
 typedef physio_packet_t uplink_t;
 static QueueHandle_t raw_tx;
+static atomic_uint reports_sent,raw_sent,paired_sent;
+
+void telemetry_counts(unsigned *reports,unsigned *waves,unsigned *paired)
+{
+    *reports=atomic_load(&reports_sent);
+    *waves=atomic_load(&raw_sent);
+    *paired=atomic_load(&paired_sent);
+}
 #else
 #define LOCAL_ROLE NODE_ENV
 typedef frame_t uplink_t;
@@ -81,6 +89,7 @@ static void radio_task(void *arg)
     ack_t confirmation = {0};
 #if CONFIG_PARTICLE_PHYSIO
     physio_raw_t raw;
+    uint8_t sending=0,valid=0;
 #else
     bool send_env=false;
     env_packet_t environment = {0};
@@ -108,7 +117,8 @@ static void radio_task(void *arg)
             ESP_LOGW(TAG, "Gateway offline, registering again");
         }
         received_t msg;
-        if (xQueueReceive(rx, &msg, pdMS_TO_TICKS(20))) {
+        // At 20 Hz each 50 ms batch needs two TX slots plus room for control.
+        if (xQueueReceive(rx, &msg, pdMS_TO_TICKS(10))) {
             TickType_t now = xTaskGetTickCount();
             if (msg.ack.header.type != MSG_ACK) {
                 if (!telemetry_gateway_online() || memcmp(gateway,msg.mac,6)) continue;
@@ -146,6 +156,15 @@ static void radio_task(void *arg)
         if (pending && xTaskNotifyWait(0, UINT32_MAX, &result, 0)) {
             pending = false;
             if (result != 1) ESP_LOGW(TAG, "Send failed");
+#if CONFIG_PARTICLE_PHYSIO
+            // Link-layer delivery only. No per-frame application ACK is required.
+            if (result==1 && sending==MSG_PHYSIO) {
+                atomic_fetch_add(&reports_sent,1);
+                if ((valid&3)==3) atomic_fetch_add(&paired_sent,1);
+            } else if (result==1 && sending==MSG_PHYSIO_RAW) {
+                atomic_fetch_add(&raw_sent,1);
+            }
+#endif
         }
         uplink_t frame;
         TickType_t now = xTaskGetTickCount();
@@ -156,6 +175,9 @@ static void radio_task(void *arg)
             pending = false;
         }
         queued_at = now;
+#if CONFIG_PARTICLE_PHYSIO
+        sending=0;
+#endif
         if (confirmation.header.type) {
             pending=esp_now_send(gateway,(const uint8_t *)&confirmation,sizeof confirmation)==ESP_OK;
             confirmation.header.type=0;
@@ -181,9 +203,14 @@ static void radio_task(void *arg)
             if (!pending) ESP_LOGW(TAG, "Control send failed");
 #if CONFIG_PARTICLE_PHYSIO
         } else if (telemetry_gateway_online() && xQueueReceive(tx,&frame,0)) {
+            sending=MSG_PHYSIO;
+            valid=frame.data.valid;
             pending=esp_now_send(gateway,(uint8_t *)&frame,sizeof frame)==ESP_OK;
+            if (!pending) ESP_LOGW(TAG,"Physio send rejected");
         } else if (telemetry_gateway_online() && xQueueReceive(raw_tx,&raw,0)) {
+            sending=MSG_PHYSIO_RAW;
             pending=esp_now_send(gateway,(uint8_t *)&raw,sizeof raw)==ESP_OK;
+            if (!pending) ESP_LOGW(TAG,"Raw send rejected");
 #else
         } else if (send_env) {
             pending=esp_now_send(gateway,(const uint8_t *)&environment,sizeof environment)==ESP_OK;

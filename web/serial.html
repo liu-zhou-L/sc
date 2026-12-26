@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SC · 生理节点串口</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b141c;color:#e9f3f8;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:auto;padding:28px 20px}header,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:16px}small,p,.muted,span{color:#9eb4c7;font-size:13px}strong{font-size:32px;display:block;font-weight:600}
+section,article{background:#111f2b;border:1px solid #233646;border-radius:14px;padding:18px;min-width:0}section,nav,.cards{margin-top:16px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}button,select{background:#1c3243;color:#dfedf7;border:1px solid #354d60;border-radius:8px;padding:8px 12px;font:inherit;cursor:pointer}
+button:hover{background:#2a465c}#live,.ok{color:#58e2bc}#live.bad,.bad{color:#ffbf70}
+canvas{display:block;width:100%;height:210px;margin-top:12px}#opt{height:150px}#sensor, #port{overflow-wrap:anywhere}footer{margin-top:16px}
+@media(max-width:700px){.cards{grid-template-columns:1fr 1fr}main{padding:18px 12px}section,article{padding:12px}strong{font-size:26px}}
+</style>
+<main>
+<header><div><h1>生理节点 · 串口监测</h1><p id="port">正在连接本地服务…</p></div><b id="live">等待数据</b></header>
+<nav><div id="gateway">网关 —</div><div><select id="range" aria-label="时间窗口"><option value="10">10 秒</option><option selected value="30">30 秒</option><option value="60">60 秒</option></select> <button id="pause">暂停</button> <button id="save">导出 CSV</button></div></nav>
+<p id="delivery"></p><div class="cards">
+<article>心率 <small>BPM</small><strong id="bpm">—</strong></article>
+<article>血氧估算 <small>%</small><strong id="spo2">—</strong></article>
+<article>心电 <small>ADC</small><strong id="ecg">—</strong></article>
+<article>电极状态<strong id="leads">—</strong></article>
+</div>
+<section><div class="line"><h2>AD8232 · 心电采样趋势</h2><span id="rate"></span></div>
+<canvas id="trace"></canvas><p>串口每批输出最后一个点，约 20 Hz。此图不能还原完整心电波形。脱落、缺测和通信中断时断线。</p></section>
+<section><div class="line"><h2>MAX30102 · 光学原始值</h2><div><b style="color:#ff8a81" id="red"></b>　<b style="color:#6bcfff" id="ir"></b></div></div><canvas id="opt"></canvas><p id="sensor"></p></section>
+<footer class="line"><span id="alarm"></span><small>本机调试 · 仅保留最近 60 秒 · 不用于医疗判断</small></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), put=(id,v)=>$(id).textContent=v;
+let snapshot, frozen=false, lost=false;
+function windowRows(){return snapshot.rows.filter(r=>snapshot.now-r.t<=+$('range').value*1000)}
+function chart(id,rows,series,empty){
+ const c=$(id), w=c.clientWidth,h=c.clientHeight,d=window.devicePixelRatio||1;
+ c.width=w*d;c.height=h*d;
+ const ctx=c.getContext('2d');ctx.scale(d,d);ctx.font='12px monospace';
+ const vals=rows.flatMap(r=>series.map(([k])=>r[k])).filter(Number.isFinite);
+ let lo=0,hi=4095;
+ if(id==='opt'&&vals.length){let a=Math.min(...vals),b=Math.max(...vals),pad=Math.max(25,(b-a)*.08);lo=Math.max(0,a-pad);hi=b+pad}
+ const sec=+$('range').value,X=t=>52+(w-76)*(1-(snapshot.now-t)/(sec*1000)),Y=v=>10+(h-38)*(hi-v)/(hi-lo);
+ ctx.strokeStyle='#263c4c';ctx.fillStyle='#91aabc';ctx.textAlign='right';
+ for(let i=0;i<=4;i++){
+  const v=lo+(hi-lo)*i/4,y=Y(v);ctx.beginPath();ctx.moveTo(52,y);ctx.lineTo(w-24,y);ctx.stroke();ctx.fillText(Math.round(v),46,y+4)
+ }
+ ctx.textAlign='center';
+ for(let i=0;i<=5;i++){
+  let x=52+(w-76)*i/5;ctx.beginPath();ctx.moveTo(x,10);ctx.lineTo(x,h-28);ctx.stroke();ctx.fillText(i===5?'当前':(i-5)*sec/5+'s',x,h-6)
+ }
+ if(!vals.length){ctx.fillStyle='#bfd2de';ctx.fillText(empty,w/2+14,h/2);return}
+ for(const [key,color] of series){
+  ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=1.7;let prev;
+  for(const r of rows){
+   const v=r[key];if(v==null){prev=null;continue}
+   const x=X(r.t),y=Y(v);ctx.beginPath();
+   if(prev && r.t-prev.t<500){ctx.moveTo(X(prev.t),Y(prev[key]));ctx.lineTo(x,y);ctx.stroke()}
+   ctx.fillRect(x-1,y-1,2,2);prev=r
+  }
+ }
+}
+function render(){
+ if(!snapshot)return;
+ const s=snapshot,rows=windowRows(),last=rows.at(-1);
+ const fresh=!lost&&s.status==='已连接'&&last&&s.now-last.t<1500,r=fresh?last:{};
+ put('port',s.port+' · 115200 · '+s.status);
+ put('live',frozen?'已暂停':lost?'本地服务已断开':fresh?'● 实时接收':'等待节点上报');$('live').className=fresh&&!frozen?'':'bad';
+ put('gateway',!fresh?'网关状态未知':r.online?'网关在线 · '+(s.gateway||'地址未捕获'):'网关未连接');
+ put('delivery',r.tx==null?'':'本次启动以来 ESP-NOW 链路发送成功 · 生理帧 '+r.tx+'（心率及血氧均有效 '+r.paired+'） · 原始帧 '+r.wave);
+ for(const k of ['bpm','spo2','ecg'])put(k,r[k]??'—');
+ put('leads',!fresh?'—':r.leads?({2:'LO+',4:'LO−',6:'双路'}[r.leads]||'')+'脱落':'未脱落');
+ $('leads').className=!fresh?'':r.leads?'bad':'ok';
+ put('red','RED '+(r.red??'—'));put('ir','IR '+(r.ir??'—'));
+ put('sensor',fresh?s.sensor||'等待光学数据':'等待串口数据');$('sensor').className=r.red==null?'bad':'ok';
+ const reasons=['摔倒','心率过高','心率过低','电极脱落','低电量','紧急求救','','','烟雾'].filter((name,i)=>name&&(s.alarm&(1<<i)));
+ put('alarm',!fresh||!r.online||s.alarm==null?'网关报警状态未知':s.alarm?'全网报警 · '+reasons.join('、')+' (0x'+s.alarm.toString(16)+')':'网关未报告报警');
+ $('alarm').className=fresh&&r.online&&s.alarm?'bad':'';
+ const hz=rows.length>1?(rows.length-1)*1000/(last.t-rows[0].t):0;
+ put('rate',rows.filter(v=>v.ecg!=null).length+' / '+rows.length+' 有效点 · '+(Number.isFinite(hz)?hz.toFixed(1):'—')+' Hz');
+ chart('trace',rows,[['ecg','#58e2bc']],'暂无有效心电采样');
+ chart('opt',rows,[['red','#ff8a81'],['ir','#6bcfff']],'暂无有效光学采样')
+}
+async function poll(){
+ if(!frozen)try{
+  const s=await (await fetch('/data',{signal:AbortSignal.timeout(2000)})).json();
+  if(!frozen){snapshot=s;lost=false;render()}
+ }catch{lost=true;if(snapshot)render();else put('live','本地服务不可用')}
+ setTimeout(poll,50)
+}
+$('pause').onclick=()=>{frozen=!frozen;put('pause',frozen?'继续':'暂停');render()};
+$('range').onchange=render;window.onresize=render;
+$('save').onclick=()=>{
+ if(!snapshot)return;
+ const rows=windowRows();if(!rows.length)return;
+ const keys=['online','red','ir','bpm','spo2','ecg','leads'];
+ const csv=['elapsed_ms,'+keys.join(','),...rows.map(r=>[r.t-rows[0].t,...keys.map(k=>r[k])].join(','))].join('\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='physio.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),500)
+};
+poll()
+</script></html>

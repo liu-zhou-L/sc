@@ -17,6 +17,10 @@ esp_err_t smoke_init(int sda, int scl)
     const i2c_master_bus_config_t pins = {
         .i2c_port = I2C_NUM_0, .clk_source = I2C_CLK_SRC_DEFAULT,
         .sda_io_num = sda, .scl_io_num = scl, .glitch_ignore_cnt = 7,
+#if CONFIG_PARTICLE_MAX30102
+        // Weak pull-ups supplement the module pull-ups on the 100 kHz bus.
+        .flags.enable_internal_pullup = true,
+#endif
     };
     const i2c_device_config_t device = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x57,
@@ -42,6 +46,10 @@ esp_err_t smoke_restart(void)
     if (reset != ESP_OK) return reset;
     int sda = gpio_get_level(CONFIG_PARTICLE_SDA);
     int scl = gpio_get_level(CONFIG_PARTICLE_SCL);
+    if (!sda || !scl) {
+        ESP_LOGW("MAX30102", "Bus stuck: idle SDA=%d SCL=%d; skipping probe", sda, scl);
+        return ESP_ERR_TIMEOUT;
+    }
     esp_err_t probe = i2c_master_probe(bus, 0x57, 50);
     ESP_LOGI("MAX30102", "I2C reset OK; idle SDA=%d SCL=%d; probe 0x57: %s",
              sda, scl, esp_err_to_name(probe));

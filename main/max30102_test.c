@@ -128,7 +128,7 @@ void app_main(void)
                 unsigned bpm=pulse_push(batch[i].ir);
                 unsigned spo2=oxygen_push(batch[i].red,batch[i].ir,bpm);
 #if CONFIG_PARTICLE_PHYSIO
-                if (seq++%5==0) physio_optical(&batch[i],spo2,bpm);
+                if (seq++%5==0) physio_optical(&batch[i],spo2);
 #else
                 printf("%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u\n",
                        seq++,batch[i].red,batch[i].ir,spo2,bpm);
@@ -143,7 +143,7 @@ void app_main(void)
         pulse_reset();
         oxygen_reset();
 #if CONFIG_PARTICLE_PHYSIO
-        physio_optical(NULL,0,0);
+        physio_optical(NULL,0);
 #elif CONFIG_PARTICLE_LCD
         draw(NULL,0,0);
 #endif

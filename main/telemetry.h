@@ -13,5 +13,6 @@ uint16_t telemetry_alarms(void);
 
 #if CONFIG_PARTICLE_PHYSIO
 #include "wire.h"
+void telemetry_counts(unsigned *reports,unsigned *waves,unsigned *paired);
 void telemetry_physio(const struct PhysioData *data,const physio_raw_t *raw);
 #endif

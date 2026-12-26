@@ -24,6 +24,7 @@ typedef struct {
         env_packet_t env;
         physio_packet_t physio;
         physio_raw_t raw;
+        legacy_physio_raw_t legacy;
         frame_t sample;
     };
 } incoming_t;
@@ -35,10 +36,10 @@ static uint16_t revision;
 
 static void receive_cb(const esp_now_recv_info_t *info,const uint8_t *bytes,int len)
 {
-    if (!info || !bytes || len<8 || len>sizeof(physio_raw_t)) return;
+    if (!info || !bytes || len<8 || len>sizeof(legacy_physio_raw_t)) return;
     incoming_t m={0};
     memcpy(m.mac,info->src_addr,6);
-    memcpy(&m.raw,bytes,len);
+    memcpy(&m.legacy,bytes,len);
     if ((len==24 && (!memcmp(bytes,"SM2",3) || !memcmp(bytes,"SD2",3))) ||
         (len==20 && (!memcmp(bytes,"SM1",3) || !memcmp(bytes,"SD1",3)))) {
         const frame_t *s=&m.sample;
@@ -53,12 +54,17 @@ static void receive_cb(const esp_now_recv_info_t *info,const uint8_t *bytes,int 
         case MSG_HEARTBEAT: if (len!=sizeof(heartbeat_t)) return; break;
         case MSG_ENV: if (len!=sizeof(env_packet_t) || m.h.src_id!=NODE_ENV) return; break;
         case MSG_PHYSIO: if (len!=sizeof(physio_packet_t) || m.h.src_id!=NODE_PHYSIO) return; break;
-        case MSG_PHYSIO_RAW:
-            if (len!=sizeof(physio_raw_t) || m.h.src_id!=NODE_PHYSIO ||
-                (m.raw.red|m.raw.ir)>0x3ffff || (m.raw.flags & ~7)) return;
-            for (int j=0;j<ECG_COUNT;j++)
-                if (m.raw.ecg[j]!=ECG_GAP && m.raw.ecg[j]>4095) return;
+        case MSG_PHYSIO_RAW: {
+            bool legacy=len==sizeof(legacy_physio_raw_t);
+            if ((!legacy && len!=sizeof(physio_raw_t)) || m.h.src_id!=NODE_PHYSIO ||
+                (m.raw.red|m.raw.ir)>0x3ffff ||
+                ((legacy?m.legacy.flags:m.raw.flags)&~7)) return;
+            const uint16_t *ecg=legacy?m.legacy.ecg:m.raw.ecg;
+            int count=legacy?LEGACY_ECG_COUNT:ECG_COUNT;
+            for (int j=0;j<count;j++)
+                if (ecg[j]!=ECG_GAP && ecg[j]>4095) return;
             break;
+        }
         case MSG_ACK: if (len!=sizeof(ack_t)) return; break;
         case MSG_ALARM: case MSG_CLEAR:
             if (len!=sizeof(alarm_packet_t) || m.alarm.data.source!=m.h.src_id) return;
@@ -266,15 +272,20 @@ static void process(const incoming_t *m,TickType_t now)
     case MSG_PHYSIO_RAW: {
         uint16_t step=m->h.seq-n->raw.header.seq;
         if (n->have_raw && (step==0 || step>=0x8000)) break;
-        unsigned shift=n->have_raw?step*ECG_COUNT:HISTORY_LENGTH;
+        bool legacy=m->h.len==sizeof(legacy_physio_raw_t)-sizeof m->h;
+        unsigned count=legacy?LEGACY_ECG_COUNT:ECG_COUNT;
+        const uint16_t *ecg=legacy?m->legacy.ecg:m->raw.ecg;
+        unsigned shift=n->have_raw?step*count:HISTORY_LENGTH;
         if (shift>HISTORY_LENGTH) shift=HISTORY_LENGTH;
         memmove(n->history,n->history+shift,HISTORY_LENGTH-shift);
         memset(n->history+HISTORY_LENGTH-shift,255,shift);
-        for (int j=0;j<ECG_COUNT;j++) {
-            uint16_t v=m->raw.ecg[j];
-            if (v!=ECG_GAP) n->history[HISTORY_LENGTH-ECG_COUNT+j]=v*254u/4095;
+        for (unsigned j=0;j<count;j++) {
+            uint16_t v=ecg[j];
+            if (v!=ECG_GAP) n->history[HISTORY_LENGTH-count+j]=v*254u/4095;
         }
-        n->raw=m->raw;
+        n->raw=(physio_raw_t){.header=m->h,.red=m->raw.red,.ir=m->raw.ir,
+                             .flags=legacy?m->legacy.flags:m->raw.flags};
+        memcpy(n->raw.ecg,ecg+count-ECG_COUNT,sizeof n->raw.ecg);
         n->raw_at=now;
         n->have_raw=true;
         break;

@@ -1,7 +1,37 @@
-/.local/
+# ESP-IDF and CMake build output. Keep published images in release/.
 /build/
+/build-*/
+/cmake-build-*/
+/managed_components/
+/compile_commands.json
+
+# Generated menuconfig files. Keep sdkconfig.defaults and role presets.
 /sdkconfig
 /sdkconfig.old
-/managed_components/
-/sdkconfig.screen*
-/sdkconfig.gateway*
+/sdkconfig.screen
+/sdkconfig.screen.old
+/sdkconfig.gateway
+/sdkconfig.gateway.old
+
+# Project-local tools, downloaded LVGL sources and Nix outputs.
+/.local/
+/.direnv/
+/result
+/result-*
+/nix/result
+/nix/result-*
+
+# Python serial monitor and local captures.
+__pycache__/
+*.py[cod]
+/.venv/
+*.log
+/physio*.csv
+
+# Editor and OS files.
+/.cache/
+/.idea/
+*.swp
+*.swo
+*~
+.DS_Store

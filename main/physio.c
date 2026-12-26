@@ -7,21 +7,22 @@
 #include "freertos/task.h"
 #include "physio.h"
 #include "telemetry.h"
+#include "ecg_rate.h"
 
 enum { OUT=17, PLUS=18, MINUS=21 };
 _Static_assert(CONFIG_PARTICLE_SDA==15 && CONFIG_PARTICLE_SCL==16,"Physio requires SDA15 SCL16");
 typedef struct {
     smoke_sample_t sample;
-    unsigned bpm,spo2;
+    unsigned spo2;
     TickType_t at;
     bool valid;
 } optical_t;
-typedef struct { optical_t optical; int ecg; unsigned leads; } screen_t;
+typedef struct { optical_t optical; int ecg; unsigned leads,bpm; } screen_t;
 static QueueHandle_t optical,screen;
 
-void physio_optical(const smoke_sample_t *sample,unsigned spo2,unsigned bpm)
+void physio_optical(const smoke_sample_t *sample,unsigned spo2)
 {
-    optical_t v={.valid=sample!=NULL,.at=xTaskGetTickCount(),.bpm=bpm,.spo2=spo2};
+    optical_t v={.valid=sample!=NULL,.at=xTaskGetTickCount(),.spo2=spo2};
     if (sample) v.sample=*sample;
     xQueueOverwrite(optical,&v);
 }
@@ -31,7 +32,7 @@ static void panel(void *arg)
     screen_t s;
     for (;;) {
         xQueueReceive(screen,&s,portMAX_DELAY);
-        physio_display(s.optical.valid?&s.optical.sample:NULL,s.optical.spo2,s.optical.bpm,
+        physio_display(s.optical.valid?&s.optical.sample:NULL,s.optical.spo2,s.bpm,
                        s.ecg,s.leads);
     }
 }
@@ -55,6 +56,7 @@ static void capture(void *arg)
         physio_raw_t wave={0};
         unsigned leads=0;
         int value=-1;
+        unsigned bpm=0;
         for (int j=0;j<ECG_COUNT;j++) {
             xTaskDelayUntil(&tick,pdMS_TO_TICKS(10));
             leads=(gpio_get_level(PLUS)?RAW_LO_PLUS:0)|(gpio_get_level(MINUS)?RAW_LO_MINUS:0);
@@ -64,6 +66,7 @@ static void capture(void *arg)
                 stable=0;
             }
             if (leads || adc_oneshot_read(adc,channel,&value)!=ESP_OK) value=-1;
+            bpm=ecg_rate_push(value);
             wave.ecg[j]=value<0?ECG_GAP:(uint16_t)value;
         }
         wave.flags=leads;
@@ -76,13 +79,16 @@ static void capture(void *arg)
             wave.ir=v->sample.ir;
             wave.flags|=RAW_OPTICAL;
         }
-        struct PhysioData result={.heart_rate=v->bpm,.spo2=v->spo2,.temperature=NAN,
-            .valid=(v->bpm?1:0)|(v->spo2?2:0),.alarm=alarm};
+        s.bpm=bpm;
+        struct PhysioData result={.heart_rate=bpm,.spo2=v->spo2,.temperature=NAN,
+            .valid=(bpm?1:0)|(v->spo2?2:0),.alarm=alarm};
         telemetry_physio(&result,&wave);
         xQueueOverwrite(screen,&s);
-        ESP_LOGI("physio","online=%d red=%lu ir=%lu bpm=%u spo2=%u ecg=%d leads=%u",
+        unsigned reports,waves,paired;
+        telemetry_counts(&reports,&waves,&paired);
+        ESP_LOGI("physio","online=%d red=%lu ir=%lu bpm=%u spo2=%u ecg=%d leads=%u tx=%u wave=%u paired=%u",
                  telemetry_gateway_online(),(unsigned long)wave.red,(unsigned long)wave.ir,
-                 v->bpm,v->spo2,value,leads);
+                 bpm,v->spo2,value,leads,reports,waves,paired);
     }
 }
 
